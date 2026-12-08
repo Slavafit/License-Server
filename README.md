@@ -313,6 +313,12 @@ document ID в назначении пропускаются, а исходны�
 `POST /admin/firestore/migrate-order-contents` сохранён для совместимости и
 обрабатывает только `order_contents`.
 
+Проверка не сканирует целиком склад назначения: Worker читает документы
+источника, запрашивает в назначении только совпадающие document ID пакетами до
+30 ID и получает `target_count` агрегатным `count`. Поэтому расход чтений
+зависит главным образом от размера переносимого склада, а не от размера
+`es-main`.
+
 В панели `/admin` есть блок **Firestore warehouse migration**. Кнопка
 **Dry run (no copying)** показывает Source, Target, Pending и Skipped по каждой
 коллекции. **Copy missing documents** доступна только после подтверждения,

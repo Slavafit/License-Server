@@ -292,6 +292,7 @@ const FIRESTORE_WAREHOUSE_COLLECTIONS = [
   "product_catalog",
 ] as const;
 const FIRESTORE_WRITE_BATCH_SIZE = 400;
+const FIRESTORE_NAME_QUERY_BATCH_SIZE = 30;
 
 async function firebaseAccessToken(env: Env): Promise<string> {
   if (!firebaseConfigured(env)) throw new ClientError("Firebase Admin is not configured", 503);
@@ -348,6 +349,83 @@ async function listFirestoreDocuments(env: Env, token: string, warehouseId: stri
   return documents;
 }
 
+export async function listMatchingFirestoreDocuments(
+  env: Env,
+  token: string,
+  warehouseId: string,
+  collection: FirestoreCollection,
+  documentIds: string[],
+  query: typeof fetch = fetch,
+): Promise<FirestoreDocument[]> {
+  if (!documentIds.length) return [];
+  const projectId = env.FIREBASE_PROJECT_ID!.trim();
+  const project = encodeURIComponent(projectId);
+  const warehouseIdEncoded = encodeURIComponent(warehouseId);
+  const queryUrl = `https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/documents/warehouses/${warehouseIdEncoded}:runQuery`;
+  const batches: string[][] = [];
+  for (let offset = 0; offset < documentIds.length; offset += FIRESTORE_NAME_QUERY_BATCH_SIZE) {
+    batches.push(documentIds.slice(offset, offset + FIRESTORE_NAME_QUERY_BATCH_SIZE));
+  }
+  const responses = await Promise.all(batches.map(async ids => {
+    const response = await query(queryUrl, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: collection }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: "__name__" },
+              op: "IN",
+              value: {
+                arrayValue: {
+                  values: ids.map(id => ({
+                    referenceValue: `projects/${projectId}/databases/(default)/documents/warehouses/${warehouseId}/${collection}/${id}`,
+                  })),
+                },
+              },
+            },
+          },
+        },
+      }),
+    });
+    if (!response.ok) throw new ClientError(`Could not check Firestore collection: ${collection}`, 502);
+    const result = await response.json() as Array<{ document?: FirestoreDocument }>;
+    return result.flatMap(item => item.document ? [item.document] : []);
+  }));
+  return responses.flat();
+}
+
+export async function countFirestoreDocuments(
+  env: Env,
+  token: string,
+  warehouseId: string,
+  collection: FirestoreCollection,
+  aggregate: typeof fetch = fetch,
+): Promise<number> {
+  const project = encodeURIComponent(env.FIREBASE_PROJECT_ID!.trim());
+  const warehouseIdEncoded = encodeURIComponent(warehouseId);
+  const queryUrl = `https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/documents/warehouses/${warehouseIdEncoded}:runAggregationQuery`;
+  const response = await aggregate(queryUrl, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      structuredAggregationQuery: {
+        structuredQuery: { from: [{ collectionId: collection }] },
+        aggregations: [{ alias: "total", count: {} }],
+      },
+    }),
+  });
+  if (!response.ok) throw new ClientError(`Could not count Firestore collection: ${collection}`, 502);
+  const result = await response.json() as Array<{
+    result?: { aggregateFields?: { total?: { integerValue?: string | number } } };
+  }>;
+  const value = result[0]?.result?.aggregateFields?.total?.integerValue;
+  const count = typeof value === "number" ? value : Number.parseInt(value ?? "0", 10);
+  if (!Number.isSafeInteger(count) || count < 0) throw new ClientError(`Invalid Firestore count: ${collection}`, 502);
+  return count;
+}
+
 function firestoreDocumentId(document: FirestoreDocument): string | null {
   const id = document.name?.split("/").pop() ?? "";
   return id && !id.includes("/") ? id : null;
@@ -356,6 +434,7 @@ function firestoreDocumentId(document: FirestoreDocument): string | null {
 export function planFirestoreMigration(
   sourceDocuments: FirestoreDocument[],
   targetDocuments: FirestoreDocument[],
+  targetCount = targetDocuments.length,
 ): { pending: FirestorePendingDocument[]; result: FirestoreMigrationResult } {
   const targetIds = new Set(targetDocuments.map(firestoreDocumentId).filter((id): id is string => Boolean(id)));
   const sourceWithIds = sourceDocuments
@@ -366,7 +445,7 @@ export function planFirestoreMigration(
     pending,
     result: {
       source_count: sourceDocuments.length,
-      target_count: targetDocuments.length,
+      target_count: targetCount,
       copy_count: pending.length,
       skipped_existing: sourceWithIds.length - pending.length,
     },
@@ -423,11 +502,13 @@ async function migrateFirestoreWarehouse(
   const results: Partial<Record<FirestoreCollection, FirestoreMigrationResult>> = {};
   let copiedTotal = 0;
   for (const collection of collections) {
-    const [sourceDocuments, targetDocuments] = await Promise.all([
+    const [sourceDocuments, targetCount] = await Promise.all([
       listFirestoreDocuments(env, token, source, collection),
-      listFirestoreDocuments(env, token, target, collection),
+      countFirestoreDocuments(env, token, target, collection),
     ]);
-    const { pending, result } = planFirestoreMigration(sourceDocuments, targetDocuments);
+    const sourceIds = sourceDocuments.map(firestoreDocumentId).filter((id): id is string => Boolean(id));
+    const targetDocuments = await listMatchingFirestoreDocuments(env, token, target, collection, sourceIds);
+    const { pending, result } = planFirestoreMigration(sourceDocuments, targetDocuments, targetCount);
 
     if (!dryRun && pending.length) {
       await copyFirestoreDocuments(env, token, target, collection, pending);
